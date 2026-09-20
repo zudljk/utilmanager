@@ -25,21 +25,23 @@ def normalize_image(data):
 
 
 def candidates_from_text(text):
-    # Prefer values explicitly followed by kWh; never add multiple displayed numbers.
-    tokens = re.findall(r'(?<![\d.,])([0-9]+(?:[.,][0-9]+)*)\s*k\s*w\s*h\b', text, re.I)
+    # Prefer explicit energy units; return kWh without adding displayed numbers.
+    tokens = re.findall(r'(?<![\d.,])([0-9]+(?:[.,][0-9]+)*)\s*([km])\s*w\s*h\b', text, re.I)
     if not tokens:
-        tokens = re.findall(r'^\s*([0-9]+(?:[.,][0-9]+)*)\s*$', text, re.M)
+        tokens = [(token, 'k') for token in re.findall(r'^\s*([0-9]+(?:[.,][0-9]+)*)\s*$', text, re.M)]
     values = []
-    for token in tokens:
+    for token, unit in tokens:
         if ',' in token:
             token = token.replace('.', '').replace(',', '.')
-        elif re.fullmatch(r'\d{1,3}(?:\.\d{3})+', token):
+        elif unit.lower() == 'k' and re.fullmatch(r'\d{1,3}(?:\.\d{3})+', token):
             token = token.replace('.', '')
         if not re.fullmatch(r'\d+(?:\.\d{1,6})?', token):
             continue
         value = Decimal(token)
-        if value <= 1_000_000 and str(value) not in values:
-            values.append(str(value))
+        if unit.lower() == 'm':
+            value *= 1000
+        if value <= 1_000_000 and value not in [Decimal(existing) for existing in values]:
+            values.append(format(value.normalize(), 'f'))
     return values[:20]
 
 

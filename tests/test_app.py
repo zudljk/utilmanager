@@ -355,6 +355,24 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(candidates_from_text('0 kWh'), ['0'])
         self.assertEqual(candidates_from_text('2026-08\n3400\nTemperatur 42'), ['3400'])
 
+    def test_ocr_mwh_converted_to_kwh(self):
+        for text, expected in (
+            ('1 MWh', ['1000']),
+            ('Verbrauch 1,25 MWh', ['1250']),
+            ('1.234 MWh', ['1234']),
+            ('1,234567 MWh', ['1234.567']),
+            ('1.000,5 MWh', []),
+            ('1000 MWh', ['1000000']),
+            ('1001 MWh', []),
+            ('0 MWh', ['0']),
+            ('1,25 m W h', ['1250']),
+            ('Heizung 1,25 MWh\nWarmwasser 400 kWh', ['1250', '400']),
+            ('1 MWh\n1000 kWh', ['1000']),
+            ('2026\n1,25 MWh', ['1250']),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(candidates_from_text(text), expected)
+
     def test_image_validation_and_real_tesseract(self):
         import shutil
         jpeg = normalize_image(image_bytes())

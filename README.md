@@ -200,6 +200,9 @@ Beispielantwort (`201 Created`):
 
 `review_url` ist relativ zur App-Adresse. Dort wird der Wert geprüft, bei Bedarf
 korrigiert und gebucht. Mehrere OCR-Kandidaten werden nicht automatisch addiert.
+Die Texterkennung unterstützt kWh und MWh. Werte in MWh werden für die Prüfung
+und Speicherung in kWh umgerechnet (z. B. 1,25 MWh → 1250 kWh).
+Bei MWh werden Komma und Punkt als Dezimaltrennzeichen unterstützt.
 Ein OCR-Fehler lässt die manuelle Prüfung des Fotos weiterhin zu.
 
 ### Aufbewahrung der Fotos

@@ -14,7 +14,7 @@ if sys.argv[1:] == ['init-env']:
     except FileExistsError:
         raise SystemExit('.env existiert bereits und wurde nicht geändert.')
     with os.fdopen(descriptor, 'w') as file:
-        file.write('APP_USER=admin\n')
+        file.write('AUTH_MODE=local\nAPP_USER=admin\n')
         for key in ('APP_PASSWORD', 'UPLOAD_TOKEN', 'SECRET_KEY'):
             file.write(f'{key}={secrets.token_urlsafe(32)}\n')
         file.write('APP_PORT=8080\nCOOKIE_SECURE=false\n')
@@ -27,7 +27,7 @@ if (ROOT / '.env').exists():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
         key, sep, value = line.partition('=')
-        if sep and key.strip() in {'APP_USER', 'APP_PASSWORD', 'UPLOAD_TOKEN', 'SECRET_KEY',
+        if sep and key.strip() in {'AUTH_MODE', 'APP_BASE_PATH', 'APP_USER', 'APP_PASSWORD', 'UPLOAD_TOKEN', 'SECRET_KEY',
                                   'APP_PORT', 'COOKIE_SECURE', 'DATA_DIR'}:
             os.environ.setdefault(key.strip(), value.strip())
 

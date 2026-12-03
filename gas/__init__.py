@@ -33,6 +33,7 @@ def create_app(test_config=None):
     app.config.from_mapping(
         DATA_DIR=os.environ.get('DATA_DIR', 'data'),
         APP_BASE_PATH=os.environ.get('APP_BASE_PATH', ''),
+        AUTH_MODE=os.environ.get('AUTH_MODE', 'local'),
         APP_USER=os.environ.get('APP_USER', 'admin'),
         APP_PASSWORD=os.environ.get('APP_PASSWORD', ''),
         UPLOAD_TOKEN=os.environ.get('UPLOAD_TOKEN', ''),
@@ -45,13 +46,21 @@ def create_app(test_config=None):
     )
     if test_config:
         app.config.update(test_config)
+    auth_mode = app.config['AUTH_MODE']
+    if auth_mode not in ('local', 'proxy'):
+        raise RuntimeError('AUTH_MODE muss local oder proxy sein.')
     base_path = normalize_base_path(app.config['APP_BASE_PATH'])
     app.config['APP_BASE_PATH'] = base_path
     app.config['APPLICATION_ROOT'] = base_path or '/'
     if base_path:
         app.wsgi_app = BasePathMiddleware(app.wsgi_app, base_path)
-    for key in ('APP_PASSWORD', 'UPLOAD_TOKEN', 'SECRET_KEY'):
-        if len(app.config[key]) < 16:
+    required_secrets = ('UPLOAD_TOKEN', 'SECRET_KEY')
+    if auth_mode == 'local':
+        if not app.config['APP_USER']:
+            raise RuntimeError('APP_USER muss im Modus local gesetzt sein.')
+        required_secrets += ('APP_PASSWORD',)
+    for key in required_secrets:
+        if not isinstance(app.config[key], str) or len(app.config[key]) < 16:
             raise RuntimeError(f'{key} muss gesetzt sein und mindestens 16 Zeichen enthalten.')
     data_dir = Path(app.config['DATA_DIR']).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -117,18 +126,26 @@ def create_app(test_config=None):
                 g.upload_error = 'Gültiger Bearer-Token erforderlich.'
                 return jsonify(error='Gültiger Bearer-Token erforderlich.'), 401
         else:
-            auth = request.authorization
-            if not auth or auth.type != 'basic' or not equal(auth.username, app.config['APP_USER']) or not equal(auth.password, app.config['APP_PASSWORD']):
-                g.upload_error = 'Anmeldung erforderlich.'
-                return Response('Anmeldung erforderlich.', 401,
-                                {'WWW-Authenticate': 'Basic realm="Gasverbrauch", charset="UTF-8"'})
-            if request.method == 'POST' and not (session.get('csrf') and equal(request.form.get('csrf'), session['csrf'])):
+            # Proxy mode trusts deployment isolation, never request headers or
+            # identities. API Bearer authentication above remains unconditional.
+            if auth_mode == 'local':
+                auth = request.authorization
+                if not auth or auth.type != 'basic' or not equal(auth.username, app.config['APP_USER']) or not equal(auth.password, app.config['APP_PASSWORD']):
+                    g.upload_error = 'Anmeldung erforderlich.'
+                    return Response('Anmeldung erforderlich.', 401,
+                                    {'WWW-Authenticate': 'Basic realm="Gasverbrauch", charset="UTF-8"'})
+            if request.method not in ('GET', 'HEAD', 'OPTIONS') and not (session.get('csrf') and equal(request.form.get('csrf'), session['csrf'])):
                 abort(400, 'Das Formular ist abgelaufen. Bitte neu laden.')
 
     @app.after_request
     def headers(response):
-        if request.method == 'POST' and request.path in ('/api/uploads', '/api/uploads/text', '/uploads/new') and response.status_code >= 400:
-            record_upload_failure(response)
+        if request.method == 'POST' and request.path in ('/api/uploads', '/api/uploads/', '/api/uploads/text', '/uploads/new') and response.status_code >= 400:
+            if response.status_code == 401:
+                # Reject unauthenticated requests without parsing or persisting
+                # caller-controlled data, including diagnostic metadata.
+                app.logger.warning('Upload abgewiesen: Anmeldung erforderlich (HTTP 401).')
+            else:
+                record_upload_failure(response)
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['X-Frame-Options'] = 'DENY'
         response.headers['Referrer-Policy'] = 'same-origin'
@@ -140,13 +157,15 @@ def create_app(test_config=None):
         # Only bounded diagnostic metadata, never request bodies or credentials.
         value = str(value)
         for key in ('UPLOAD_TOKEN', 'APP_PASSWORD', 'SECRET_KEY'):
-            value = value.replace(app.config[key], '[entfernt]')
+            if app.config[key]:
+                value = value.replace(app.config[key], '[entfernt]')
         return ''.join(char if char.isprintable() else ' ' for char in value)[:limit]
 
     def record_upload_failure(response):
         reason = diagnostic_text(getattr(g, 'upload_error', 'Interner Serverfehler. Details stehen im Serverlog.'))
         stage = getattr(g, 'upload_stage', 'Anfrageprüfung')
-        source = {'/api/uploads': 'iPhone / API', '/api/uploads/text': 'iPhone / Text'}.get(request.path, 'Webformular')
+        source = {'/api/uploads': 'iPhone / API', '/api/uploads/': 'iPhone / API',
+                  '/api/uploads/text': 'iPhone / Text'}.get(request.path, 'Webformular')
         # Do not access request.form/files here: parsing may already have failed,
         # or the request may have been rejected before reading its body (401/413).
         fields = getattr(g, 'upload_fields', None)
@@ -371,7 +390,7 @@ def create_app(test_config=None):
                     candidates_kwh=json.loads(row['candidates']), warning=row['warning'],
                     review_url=url_for('review', upload_id=row['id']))
 
-    @app.post('/api/uploads')
+    @app.post('/api/uploads', strict_slashes=False)
     def upload():
         g.upload_stage = 'Formular lesen'
         form, files = request.form, request.files

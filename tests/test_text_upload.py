@@ -148,7 +148,7 @@ class TextUploadTest(unittest.TestCase):
         self.assertEqual([r.status_code for r in cases], [401, 400, 400, 400, 400, 413, 415, 400])
         with connection(self.path) as db:
             failures = [dict(row) for row in db.execute('SELECT * FROM upload_failures')]
-            self.assertEqual(len(failures), len(cases))
+            self.assertEqual(len(failures), len(cases) - 1)  # 401 never writes to the database.
             self.assertTrue(all(row['source'] == 'iPhone / Text' for row in failures))
             self.assertEqual(db.execute('SELECT COUNT(*) FROM uploads').fetchone()[0], 0)
         self.assertNotIn('private-body', str(failures) + str(logs.output))

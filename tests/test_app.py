@@ -277,7 +277,7 @@ class AppTest(unittest.TestCase):
                          [400, 400, 400, 401, 413])
         with connection(self.path) as db:
             rows = [dict(row) for row in db.execute('SELECT * FROM upload_failures ORDER BY id')]
-            self.assertEqual(len(rows), 5)
+            self.assertEqual(len(rows), 4)
             self.assertEqual(json.loads(rows[0]['fields_json']), {'text': ['image'], 'files': []})
             self.assertEqual(json.loads(rows[1]['fields_json'])['files'], ['image'])
             self.assertIsNone(json.loads(rows[-1]['fields_json']))
@@ -291,7 +291,7 @@ class AppTest(unittest.TestCase):
         restarted = create_app(dict(self.app.config)).test_client()
         self.assertEqual(restarted.get('/uploads').status_code, 401)
         page = restarted.get('/uploads', headers=AUTH)
-        self.assertIn('Fehlgeschlagene Uploads (5)', page.text)
+        self.assertIn('Fehlgeschlagene Uploads (4)', page.text)
         self.assertIn('HTTP 413', page.text)
         self.assertIn('Bildformat prüfen', page.text)
         for secret in (TOKEN, PASSWORD, 'wrong-secret', 'not-a-file-secret-value', 'not-a-photo-secret-value'):
@@ -344,18 +344,21 @@ class AppTest(unittest.TestCase):
         self.assertEqual(list((Path(self.temp.name) / 'photos').iterdir()), [])
 
     def test_upload_failure_retention_and_database_unavailable(self):
+        self.setup_tank()
         with connection(self.path) as db:
             db.executemany("INSERT INTO upload_failures(source,status_code,reason,stage,content_type,fields_json) VALUES('API',400,?,'Test','','null')",
                            [(f'Failure {i}',) for i in range(100)])
         with self.assertLogs(self.app.logger, level='WARNING'):
-            self.client.post('/api/uploads')
+            self.client.post('/api/uploads', headers=API_AUTH)
         with connection(self.path) as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM upload_failures').fetchone()[0], 100)
             self.assertEqual(db.execute('SELECT MIN(id) FROM upload_failures').fetchone()[0], 2)
+        # Invalid request format fails before using the DB; failure persistence
+        # must preserve the original response even if the DB is unavailable.
         with patch('gas.connection', side_effect=sqlite3.OperationalError('database full')), self.assertLogs(self.app.logger) as logs:
-            response = self.client.post('/api/uploads')
-        self.assertEqual(response.status_code, 401)
-        self.assertIn('Gültiger Bearer-Token', response.json['error'])
+            response = self.client.post('/api/uploads/text', headers=API_AUTH, json={'text': 'invalid format'})
+        self.assertEqual(response.status_code, 415)
+        self.assertIn('error', response.json)
         self.assertIn('konnte nicht gespeichert', str(logs.output))
         self.assertNotIn('X-Upload-Failure-ID', response.headers)
 
@@ -367,7 +370,7 @@ class AppTest(unittest.TestCase):
             db.execute('PRAGMA user_version=1')
         app = create_app(dict(self.app.config))
         with self.assertLogs(app.logger, level='WARNING'):
-            app.test_client().post('/api/uploads')
+            app.test_client().post('/api/uploads', headers=API_AUTH)
         with connection(self.path) as db:
             self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 3)
             self.assertEqual(db.execute('SELECT kwh FROM consumption').fetchone()[0], '657')

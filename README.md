@@ -33,8 +33,9 @@ docker compose up -d --build
 
 `init-env` benötigt nur die Python-Standardbibliothek und legt individuelle
 Zugangsdaten in `.env` an. Eine vorhandene Datei wird **nicht überschrieben**.
-Alternativ `.env.example` nach `.env` kopieren und die drei Geheimnisse setzen.
-Jedes benötigt mindestens 16 Zeichen, empfohlen sind zufällige 32-Byte-Werte.
+Alternativ die Variablen selbst in `.env` setzen. Im Standardmodus `local`
+benötigen `APP_PASSWORD`, `UPLOAD_TOKEN` und `SECRET_KEY` jeweils mindestens
+16 Zeichen, empfohlen sind zufällige 32-Byte-Werte.
 
 Die Oberfläche ist lokal unter **http://127.0.0.1:8080** erreichbar. Benutzername
 und Passwort stehen in `.env` unter `APP_USER` und `APP_PASSWORD`.
@@ -54,8 +55,8 @@ entfallen. Für einen Reverse Proxy direkt auf dem Host ist das Ziel
 `http://127.0.0.1:8080`.
 
 - HTTPS am Reverse Proxy verwenden; danach `COOKIE_SECURE=true` setzen.
-- Den `Authorization`-Header an die App weiterreichen. Die App nutzt HTTP Basic
-  für den Browser und Bearer-Authentifizierung für `/api/`.
+- Den `Authorization`-Header an die App weiterreichen. Im Standardmodus nutzt
+  die App HTTP Basic für den Browser; `/api/` verlangt in beiden Modi Bearer.
 - Upload-Limit des Proxys auf mindestens 12 MiB und Upstream-Timeout auf
   mindestens 60 Sekunden setzen.
 - Das Volume auf einem **lokalen Datenträger** des Odroid betreiben, nicht auf
@@ -104,6 +105,101 @@ API-Clients verwenden dann beispielsweise `/utilmanager/api/uploads`.
 Der interne Docker-Healthcheck unter `/healthz` funktioniert weiterhin.
 Direkte Backend-Anfragen ohne Präfix bleiben für Proxys mit entferntem Präfix
 möglich; ihre generierten Links enthalten ebenfalls `APP_BASE_PATH`.
+
+### Authentifizierung hinter Traefik und Authelia
+
+`AUTH_MODE` wird ausschließlich beim Serverstart aus der Konfiguration gelesen.
+Erlaubt sind genau `local` (Standard) und `proxy`; andere Werte verhindern den
+Start mit einer Konfigurationsfehlermeldung. Request-Header und Parameter können
+den Modus nicht umschalten.
+
+| Variable | `local` | `proxy` |
+| --- | --- | --- |
+| `AUTH_MODE` | `local` oder weglassen | ausdrücklich `proxy` |
+| `APP_USER` | HTTP-Basic-Benutzer, Standard `admin`, darf nicht leer sein | unbenutzt, darf fehlen oder leer sein |
+| `APP_PASSWORD` | mindestens 16 Zeichen | unbenutzt, darf fehlen oder leer sein |
+| `UPLOAD_TOKEN` | mindestens 16 Zeichen | weiterhin mindestens 16 Zeichen |
+| `SECRET_KEY` | mindestens 16 Zeichen | weiterhin mindestens 16 Zeichen für signierte Sessions/CSRF |
+| `COOKIE_SECURE` | bei HTTPS `true` | bei HTTPS `true` |
+| `APP_BASE_PATH` | öffentlicher Pfad, sonst leer | hier `/utilmanager` |
+| `DATA_DIR` | persistentes Datenverzeichnis | dasselbe persistente Datenverzeichnis |
+
+Im Modus `local` bleibt die bisherige HTTP-Basic-Anmeldung des Browsers erhalten.
+Es gibt keine eigene Benutzerverwaltung und keine Login-/Logout-Seite oder
+Login-Weiterleitung. Im Modus `proxy` entfällt die Basic-Abfrage vollständig,
+auch für statische Dateien, Formulare, Fotos und Prüfseiten. Alle vom Proxy
+zugelassenen Benutzer haben vollen Zugriff auf dieselben Daten. Die Anwendung
+übernimmt keine Benutzeridentitäten aus Headern, prüft keine Authelia-Cookies
+und führt keine OIDC-Anmeldung durch. Eine Abmeldung erfolgt außerhalb der App
+bei Authelia; Utilmanager bietet dafür keinen eigenen Logout an.
+
+**Vertrauensgrenze:** Im Modus `proxy` authentifiziert die Anwendung
+Browserzugriffe selbst nicht mehr. Jeder, der das Backend direkt erreichen
+kann, hat Browserzugriff. Deshalb darf der Container keinen veröffentlichten
+Host-Port erhalten; auch der Zugang über sein Docker-Netz muss auf die
+vorgesehenen Dienste begrenzt bleiben. LAN/WireGuard-Beschränkung und Authelia
+müssen den gesamten externen Browserzugang schützen. `/healthz` bleibt als
+interner Healthcheck ohne App-Anmeldung erreichbar; extern schützt ihn ebenfalls
+der allgemeine Router. CSRF, signierte Sessions mit HttpOnly/SameSite=Strict,
+Eingabeprüfung, Revisions-/Statusprüfungen und Upload-Limits bleiben erhalten.
+
+Browser-Uploads verwenden bereits eine getrennte Route: `GET/POST /uploads/new`
+mit CSRF-Formular und anschließender Weiterleitung zur Prüfung. Sie verwenden
+dieselbe interne Bildverarbeitung wie die API, benötigen aber keinen Bearer-Token.
+Die API-Routen selbst prüfen den Token immer, auch bei vorhandener Browser- oder
+Authelia-Sitzung. Der Server-Token wird weder in HTML noch JavaScript eingebettet.
+
+#### Migration und Routing in `orion-arm`
+
+Die Infrastruktur wird im separaten Repository `orion-arm` angepasst; die
+mitgelieferte `compose.yaml` bleibt ein lokales Startbeispiel mit Loopback-Port.
+Die neue optionale Passwortvariable wird beim App-Start abhängig vom Modus
+validiert. `manage.py` liest `AUTH_MODE` und `APP_BASE_PATH` auch aus `.env`.
+
+1. Zunächst mit `AUTH_MODE=local` weiterbetreiben. Im Infrastruktur-Stack den
+   veröffentlichten Host-Port entfernen, persistentes Volume beibehalten und
+   Traefik über das vorgesehene Docker-Netz mit `http://gasverbrauch:8000` verbinden.
+2. Für `https://aludra.zudljk.dynv6.net/utilmanager/` den allgemeinen HTTPS-Router
+   auf Host und Pfadgrenze `/utilmanager` bzw. `/utilmanager/…` beschränken.
+   Middleware-Reihenfolge: **Netzwerkprüfung → Authelia → StripPrefix → App**.
+3. Einen höher priorisierten HTTPS-Router ausschließlich für **POST** und die
+   beiden **exakten** Pfade unten einrichten, mit demselben Host und derselben
+   LAN/WireGuard-Netzwerkprüfung. Reihenfolge: **Netzwerkprüfung → StripPrefix →
+   App mit Bearer-Prüfung**, ohne interaktive Authelia-Weiterleitung. Den
+   `Authorization: Bearer …`-Header unverändert an die App weiterreichen und
+   in Proxy-/Access-Logs keine Authorization-Header aufzeichnen.
+4. Vor der Umschaltung prüfen, dass alle anderen Pfade und Methoden durch
+   Authelia gehen, direkte Backend-Zugriffe ausgeschlossen sind und beide
+   Maschinenpfade mit Token funktionieren bzw. ohne Token JSON mit HTTP 401
+   liefern. Upload-Limit mindestens 12 MiB, Timeout mindestens 60 Sekunden.
+5. **Erst wenn der gesamte Browserzugang durch Traefik/Authelia geschützt ist
+   und beide Upload-Routen gezielt abgesichert sind, `AUTH_MODE=proxy` setzen.**
+   Dazu `APP_BASE_PATH=/utilmanager` und `COOKIE_SECURE=true` setzen;
+   `UPLOAD_TOKEN`, `SECRET_KEY` und Datenvolume unverändert weiterverwenden.
+   `APP_USER`/`APP_PASSWORD` können dann entfallen. Kein Datenbankumbau nötig.
+
+| Externer Maschinenaufruf | Nach StripPrefix |
+| --- | --- |
+| `POST /utilmanager/api/uploads/text` | `POST /api/uploads/text` |
+| `POST /utilmanager/api/uploads/` | `POST /api/uploads/` |
+
+Keine pauschale Ausnahme für `/api/`, keine Ausnahme für Upload-Statusabfragen,
+Browserformulare oder andere HTTP-Methoden einrichten. Die App akzeptiert den
+Bild-Upload zur Kompatibilität auch ohne abschließenden Slash, jeweils direkt
+ohne Redirect. Die geplante Proxy-Ausnahme gilt nur für die oben genannten
+exakten Pfade; Maschinenclients sollen diese verwenden. `GET /api/uploads/<id>`
+verlangt weiterhin Bearer, erhält aber keine Authelia-Ausnahme in diesem Routing.
+
+Die bisherigen Request-Formate bleiben gültig: Bild als Multipart-Dateifeld
+`image`, Text als UTF-8 `text/plain` mit optionalem `month`-Queryparameter oder
+als Formularfeld `text` mit optionalem `month`. Idempotenz und JSON-Antworten
+einschließlich präfixierter `review_url` bleiben erhalten. Tokens gehören
+ausschließlich in den Authorization-Header, niemals in URLs.
+
+Für eine Rückkehr zu `local` zuerst gültige lokale Zugangsdaten bereitstellen,
+dann den Modus wechseln und die Basic-Anmeldung prüfen. Proxy-Schutz während
+der Umstellung beibehalten. Deployment und Infrastrukturprüfung erfolgen
+separat; dieses Repository verändert oder deployt `orion-arm` nicht.
 
 ## Rechenmodell und Import
 
@@ -239,12 +335,16 @@ ausgelesen – die Namen der Datei- und Textfelder. Feldwerte, Zugangsdaten und
 zusätzliche Bilddateien werden dafür nicht gespeichert. Das Protokoll behält
 automatisch nur die letzten 100 Fehler und ist Teil des SQLite-Backups.
 
-Auch Fehler vor der eigentlichen Fotoverarbeitung werden erfasst, z. B. fehlende
-Anmeldung (401), fehlendes Dateifeld oder ungültiges Bild (400), Konflikte (409)
+Auch Fehler vor der eigentlichen Fotoverarbeitung werden nach erfolgreicher
+Anmeldung erfasst, z. B. fehlendes Dateifeld oder ungültiges Bild (400), Konflikte (409)
 und zu große Anfragen (413). Bei internen Fehlern (500) nennt die Übersicht den
 Verarbeitungsschritt; technische Details stehen im Serverlog. Dort erscheint
 auch für jeden fehlgeschlagenen Upload eine Warnung mit Fehlergrund und
-Versuchsnummer (`X-Upload-Failure-ID` im Response-Header).
+Versuchsnummer (`X-Upload-Failure-ID` im Response-Header). Eine Ausnahme sind
+Anmeldefehler (401): Sie erzeugen nur eine allgemeine Warnung ohne Anfragedaten
+im Serverlog. Der Body wird nicht gelesen, Datenbank und Fotos bleiben unverändert,
+und es gibt keine `X-Upload-Failure-ID`. So können ungültige Tokens keine
+gespeicherten Diagnoseeinträge erzeugen oder verdrängen.
 
 Die Datenbank wird beim App-Start automatisch erweitert. Frühere Fehlversuche
 können nicht nachträglich rekonstruiert werden. Anfragen, die bereits Traefik
@@ -434,6 +534,18 @@ prüfen den echten ODS-Import, Null/fehlend, Korrekturen, Prognosen, Preise,
 Authentifizierung, CSRF, Idempotenz, Upload-Prüfung und Backup/Restore. Der
 Tesseract-Test verwendet ein synthetisches Bild; die Erkennungsqualität des
 konkreten Thermendisplays muss noch mit echten Fotos erprobt werden.
+
+Gezielte Authentifizierungs-/Proxy-Tests ohne private ODS-Datei:
+
+```sh
+.venv/bin/python -m unittest discover -s tests -p test_auth_modes.py -v
+```
+
+Diese prüfen beide Modi, Startvalidierung, Header-Manipulation, Browser-CSRF,
+Tokenabweisung ohne Bodyverarbeitung oder Datenbankänderung, Bild-Uploads mit
+und ohne Slash sowie Textformate mit beibehaltenem und entferntem Basispräfix.
+Sechs bestehende Import-/Integrationstests benötigen zusätzlich die private
+`Gasverbrauch.ods` im Projektverzeichnis; sie ist nicht Teil dieses Repositories.
 
 ## Struktur
 

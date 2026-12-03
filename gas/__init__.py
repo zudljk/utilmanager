@@ -13,15 +13,16 @@ from zoneinfo import ZoneInfo
 from datetime import datetime
 
 import click
-from flask import (Flask, Response, abort, flash, jsonify, redirect, render_template,
+from flask import (Flask, Response, abort, flash, g, jsonify, redirect, render_template,
                    request, send_from_directory, session, url_for)
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import BadRequest, HTTPException
 
 from .db import audit, connection, initialize
 from .domain import (ValidationError, formatted, ledger, month_key, number,
                      previous_month, quantity, validate_period)
 from .importer import apply_import, read_ods
 from .ocr import normalize_image, recognize
+from .text_readings import MAX_TEXT_LENGTH, MAX_TEXT_REQUEST, extract_text_reading
 from .photos import photo_lock
 from .mount import BasePathMiddleware, normalize_base_path
 
@@ -73,6 +74,8 @@ def create_app(test_config=None):
         return wrapped
 
     def remove_photo(filename):
+        if not filename:
+            return True  # Text-only drafts never own a photo file.
         try:
             (photo_dir / filename).unlink(missing_ok=True)
             return True
@@ -102,15 +105,20 @@ def create_app(test_config=None):
 
     @app.before_request
     def authenticate():
+        g.upload_stage = 'Anmeldung und Anfrageprüfung'
+        if request.path == '/api/uploads/text':
+            request.max_content_length = min(app.config['MAX_CONTENT_LENGTH'], MAX_TEXT_REQUEST)
         if request.path == '/healthz' and request.method == 'GET':
             return None
         if request.path.startswith('/api/'):
             expected = 'Bearer ' + app.config['UPLOAD_TOKEN']
             if not equal(request.headers.get('Authorization'), expected):
+                g.upload_error = 'Gültiger Bearer-Token erforderlich.'
                 return jsonify(error='Gültiger Bearer-Token erforderlich.'), 401
         else:
             auth = request.authorization
             if not auth or auth.type != 'basic' or not equal(auth.username, app.config['APP_USER']) or not equal(auth.password, app.config['APP_PASSWORD']):
+                g.upload_error = 'Anmeldung erforderlich.'
                 return Response('Anmeldung erforderlich.', 401,
                                 {'WWW-Authenticate': 'Basic realm="Gasverbrauch", charset="UTF-8"'})
             if request.method == 'POST' and not (session.get('csrf') and equal(request.form.get('csrf'), session['csrf'])):
@@ -118,6 +126,8 @@ def create_app(test_config=None):
 
     @app.after_request
     def headers(response):
+        if request.method == 'POST' and request.path in ('/api/uploads', '/api/uploads/text', '/uploads/new') and response.status_code >= 400:
+            record_upload_failure(response)
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['X-Frame-Options'] = 'DENY'
         response.headers['Referrer-Policy'] = 'same-origin'
@@ -125,21 +135,63 @@ def create_app(test_config=None):
         response.headers['Cache-Control'] = 'no-store'
         return response
 
+    def diagnostic_text(value, limit=1000):
+        # Only bounded diagnostic metadata, never request bodies or credentials.
+        value = str(value)
+        for key in ('UPLOAD_TOKEN', 'APP_PASSWORD', 'SECRET_KEY'):
+            value = value.replace(app.config[key], '[entfernt]')
+        return ''.join(char if char.isprintable() else ' ' for char in value)[:limit]
+
+    def record_upload_failure(response):
+        reason = diagnostic_text(getattr(g, 'upload_error', 'Interner Serverfehler. Details stehen im Serverlog.'))
+        stage = getattr(g, 'upload_stage', 'Anfrageprüfung')
+        source = {'/api/uploads': 'iPhone / API', '/api/uploads/text': 'iPhone / Text'}.get(request.path, 'Webformular')
+        # Do not access request.form/files here: parsing may already have failed,
+        # or the request may have been rejected before reading its body (401/413).
+        fields = getattr(g, 'upload_fields', None)
+        failure_id = None
+        try:
+            with db_context() as db:
+                inserted_id = db.execute(
+                    'INSERT INTO upload_failures(source,status_code,reason,stage,content_type,content_length,fields_json) VALUES(?,?,?,?,?,?,?)',
+                    (source, response.status_code, reason, stage, diagnostic_text(request.mimetype, 128),
+                     request.content_length, json.dumps(fields, ensure_ascii=False))).lastrowid
+                db.execute('DELETE FROM upload_failures WHERE id NOT IN (SELECT id FROM upload_failures ORDER BY id DESC LIMIT 100)')
+            failure_id = inserted_id
+        except (sqlite3.Error, OSError):
+            # A full/unavailable database must not replace the original error.
+            app.logger.exception('Upload-Fehlerprotokoll konnte nicht gespeichert werden.')
+        app.logger.warning('Upload fehlgeschlagen: Versuch=%s Quelle=%s HTTP=%s Schritt=%s Grund=%s',
+                           failure_id or '-', source, response.status_code, stage, reason)
+        if failure_id is not None:
+            response.headers['X-Upload-Failure-ID'] = str(failure_id)
+
     @app.errorhandler(ValidationError)
     def validation_error(exc):
+        g.upload_error = str(exc)
         if request.path.startswith('/api/'):
             return jsonify(error=str(exc)), 400
         return render_template('error.html', message=str(exc)), 400
 
     @app.errorhandler(HTTPException)
     def http_error(exc):
+        message = exc.description
+        if exc.code == 413:
+            message = ('Text-Upload zu groß. Maximal 64 KiB pro Anfrage.' if request.path == '/api/uploads/text'
+                       else 'Anfrage zu groß. Maximal 12 MiB insgesamt und 128 KiB für Text-Formularfelder.')
+        elif exc.code == 400 and exc.description == BadRequest.description:
+            message = 'Die Anfrage ist unvollständig oder ungültig. Bitte das Formularformat prüfen.'
+        elif exc.code == 500:
+            message = 'Interner Serverfehler. Details stehen im Serverlog.'
+        g.upload_error = message
         if request.path.startswith('/api/'):
-            return jsonify(error=exc.description), exc.code
-        return render_template('error.html', message=('Datei zu groß. Maximal 12 MiB.' if exc.code == 413 else exc.description)), exc.code
+            return jsonify(error=message), exc.code
+        return render_template('error.html', message=message), exc.code
 
     @app.errorhandler(sqlite3.IntegrityError)
     def conflict(exc):
         message = 'Der Datensatz existiert bereits oder wurde gleichzeitig geändert. Bitte die Übersicht neu laden.'
+        g.upload_error = message
         if request.path.startswith('/api/'):
             return jsonify(error=message), 409
         return render_template('error.html', message=message), 409
@@ -304,19 +356,29 @@ def create_app(test_config=None):
 
     def upload_payload(row):
         return dict(id=row['id'], month=row['month'], status=row['status'],
-                    photo_available=row['status'] == 'pending' and (photo_dir / row['filename']).is_file(),
+                    source_type=row['source_type'],
+                    photo_available=bool(row['filename']) and row['status'] == 'pending' and (photo_dir / row['filename']).is_file(),
                     candidates_kwh=json.loads(row['candidates']), warning=row['warning'],
                     review_url=url_for('review', upload_id=row['id']))
 
     @app.post('/api/uploads')
     def upload():
+        g.upload_stage = 'Formular lesen'
+        form, files = request.form, request.files
+        g.upload_fields = {
+            'text': [diagnostic_text(name, 80) for name in list(form)[:20]],
+            'files': [diagnostic_text(name, 80) for name in list(files)[:20]],
+        }
+        g.upload_stage = 'Verbrauchsmonat und Tank prüfen'
         with db_context() as db:
-            month = validate_period(request.form.get('month') or previous_month(today()), configured(db), today())
-        source = request.files.get('image')
+            month = validate_period(form.get('month') or previous_month(today()), configured(db), today())
+        g.upload_stage = 'Fotodatei lesen'
+        source = files.get('image')
         if not source:
-            raise ValidationError('Das Multipart-Feld image mit einem Foto fehlt.')
+            raise ValidationError('Das Multipart-Dateifeld image mit einem Foto fehlt. In Kurzbefehle: Anfragetext „Formular“, Feldtyp „Datei“, Schlüssel „image“ und die Foto-Variable als Wert auswählen.')
         raw = source.read()
         digest = hashlib.sha256(raw).hexdigest()
+        g.upload_stage = 'Doppelte Uploads prüfen'
         key = request.headers.get('Idempotency-Key') or None
         if key and (len(key) > 128 or not key.isascii()):
             raise ValidationError('Idempotency-Key muss aus höchstens 128 ASCII-Zeichen bestehen.')
@@ -326,13 +388,17 @@ def create_app(test_config=None):
                 if existing['sha256'] != digest or existing['month'] != month:
                     abort(409, 'Foto oder Idempotency-Key wurde bereits für einen anderen Upload verwendet.')
                 return jsonify(upload_payload(existing)), 200
+        g.upload_stage = 'Bildformat prüfen'
         jpeg = normalize_image(raw)
         upload_id = uuid.uuid4().hex
         filename = upload_id + '.jpg'
         path = photo_dir / filename
-        path.write_bytes(jpeg)
         try:
+            g.upload_stage = 'Bilddatei speichern'
+            path.write_bytes(jpeg)
+            g.upload_stage = 'Texterkennung'
             text, candidates, warning = recognize(path)
+            g.upload_stage = 'Fotoentwurf speichern'
             with db_context() as db:
                 db.execute('INSERT INTO uploads(id,sha256,request_key,month,filename,ocr_text,candidates,warning) VALUES(?,?,?,?,?,?,?,?)',
                            (upload_id, digest, key, month, filename, text, json.dumps(candidates), warning))
@@ -340,6 +406,52 @@ def create_app(test_config=None):
         except Exception:
             path.unlink(missing_ok=True)
             raise
+        return jsonify(upload_payload(row)), 201
+
+    @app.post('/api/uploads/text')
+    def text_upload():
+        g.upload_stage = 'OCR-Text lesen'
+        if request.mimetype == 'text/plain':
+            try:
+                text = request.get_data(cache=False).decode('utf-8-sig')
+            except UnicodeDecodeError:
+                raise ValidationError('Bitte den Text als UTF-8 senden.')
+            raw_month = request.args.get('month')
+        elif request.mimetype in ('multipart/form-data', 'application/x-www-form-urlencoded'):
+            g.upload_fields = {'text': [diagnostic_text(name, 80) for name in list(request.form)[:20]],
+                               'files': [diagnostic_text(name, 80) for name in list(request.files)[:20]]}
+            if request.files:
+                raise ValidationError('Dieser Endpoint erwartet das Textfeld text, keine Datei.')
+            text = request.form.get('text', '')
+            raw_month = request.form.get('month')
+        else:
+            abort(415, 'Bitte text/plain (UTF-8) oder ein Formular mit dem Textfeld text senden.')
+        text = text.replace('\r\n', '\n').replace('\r', '\n')
+        if not text.strip() or '\x00' in text:
+            raise ValidationError('Bitte einen nicht leeren OCR-Text ohne Nullzeichen senden.')
+        if len(text) > MAX_TEXT_LENGTH:
+            raise ValidationError('Der OCR-Text darf höchstens 16000 Zeichen enthalten.')
+        g.upload_stage = 'Verbrauchsmonat und Tank prüfen'
+        with db_context() as db:
+            month = validate_period(raw_month or previous_month(today()), configured(db), today())
+        digest = hashlib.sha256(b'text\0' + text.encode('utf-8')).hexdigest()
+        key = request.headers.get('Idempotency-Key') or None
+        if key and (len(key) > 128 or not key.isascii()):
+            raise ValidationError('Idempotency-Key muss aus höchstens 128 ASCII-Zeichen bestehen.')
+        g.upload_stage = 'Doppelte Uploads prüfen'
+        with db_context() as db:
+            existing = db.execute('SELECT * FROM uploads WHERE sha256=? OR request_key=?', (digest, key)).fetchall()
+            if existing:
+                if any(row['sha256'] != digest or row['month'] != month or row['source_type'] != 'text' for row in existing):
+                    abort(409, 'Text oder Idempotency-Key wurde bereits für einen anderen Upload verwendet.')
+                return jsonify(upload_payload(existing[0])), 200
+        g.upload_stage = 'OCR-Text auswerten'
+        candidates, warning = extract_text_reading(text)
+        upload_id = uuid.uuid4().hex
+        with db_context() as db:
+            db.execute("INSERT INTO uploads(id,sha256,request_key,month,filename,ocr_text,candidates,warning,source_type) VALUES(?,?,?,?,'',?,?,?,'text')",
+                       (upload_id, digest, key, month, text, json.dumps(candidates), warning))
+            row = db.execute('SELECT * FROM uploads WHERE id=?', (upload_id,)).fetchone()
         return jsonify(upload_payload(row)), 201
 
     @app.get('/api/uploads/<upload_id>')
@@ -354,7 +466,18 @@ def create_app(test_config=None):
     def uploads():
         with db_context() as db:
             rows = db.execute("SELECT * FROM uploads ORDER BY status='pending' DESC,created_at DESC").fetchall()
-            return render_template('uploads.html', uploads=rows)
+            failures = [dict(row) for row in db.execute('SELECT * FROM upload_failures ORDER BY id DESC LIMIT 100')]
+            for failure in failures:
+                failure['fields'] = json.loads(failure['fields_json'])
+            return render_template('uploads.html', uploads=rows, failures=failures)
+
+    @app.get('/help/iphone-shortcut')
+    def iphone_shortcut():
+        return render_template('iphone_shortcut.html')
+
+    @app.get('/help/iphone-text-shortcut')
+    def iphone_text_shortcut():
+        return render_template('iphone_text_shortcut.html')
 
     @app.route('/uploads/new', methods=['GET', 'POST'])
     def web_upload():
@@ -375,7 +498,7 @@ def create_app(test_config=None):
             if request.method == 'GET':
                 values = json.loads(row['candidates'])
                 return render_template('review.html', upload=row, candidates=values,
-                                       photo_available=row['status'] == 'pending' and (photo_dir / row['filename']).is_file(),
+                                       photo_available=bool(row['filename']) and row['status'] == 'pending' and (photo_dir / row['filename']).is_file(),
                                        candidate=values[0] if len(values) == 1 else '')
             if row['status'] != 'pending':
                 abort(409, 'Dieses Foto wurde bereits bearbeitet.')
@@ -397,10 +520,33 @@ def create_app(test_config=None):
         # Commit the booking first. Any validation or database failure above
         # preserves the photo. Backups hold the same cross-process lock.
         removed = remove_photo(row['filename'])
-        flash('Verbrauch bestätigt und gebucht.' if action == 'confirm' else 'Foto verworfen; kein Verbrauch gebucht.')
+        flash('Verbrauch bestätigt und gebucht.' if action == 'confirm' else 'Entwurf verworfen; kein Verbrauch gebucht.')
         if not removed:
             flash('Das Foto konnte noch nicht gelöscht werden. Die Bereinigung wird beim nächsten App-Start erneut versucht.')
         return redirect(url_for('uploads'))
+
+    @app.post('/uploads/<upload_id>/ocr')
+    @photo_operation
+    def retry_ocr(upload_id):
+        with db_context() as db:
+            row = db.execute('SELECT * FROM uploads WHERE id=?', (upload_id,)).fetchone()
+            if not row:
+                abort(404)
+            if row['status'] != 'pending':
+                abort(409, 'Dieses Foto wurde bereits bearbeitet.')
+            if row['source_type'] == 'text':
+                abort(409, 'Dieser Entwurf enthält nur Text; eine Foto-Texterkennung ist nicht möglich.')
+            path = photo_dir / row['filename']
+            if not path.is_file():
+                abort(410, 'Das Foto ist nicht mehr verfügbar.')
+            text, candidates, warning = recognize(path)
+            db.execute('UPDATE uploads SET ocr_text=?,candidates=?,warning=? WHERE id=?',
+                       (text, json.dumps(candidates), warning, upload_id))
+            audit(db, 'ocr', 'upload', upload_id,
+                  before=dict(candidates=json.loads(row['candidates'])),
+                  after=dict(candidates=candidates, warning=warning))
+        flash('Texterkennung erneut ausgeführt. Bitte Messwert und Monat am Foto prüfen.')
+        return redirect(url_for('review', upload_id=upload_id))
 
     @app.get('/photos/<upload_id>')
     def photo(upload_id):
@@ -408,6 +554,8 @@ def create_app(test_config=None):
             row = db.execute('SELECT filename,status FROM uploads WHERE id=?', (upload_id,)).fetchone()
             if not row:
                 abort(404)
+            if not row['filename']:
+                abort(410, 'Für diesen Textentwurf wurde kein Foto hochgeladen.')
             if row['status'] != 'pending':
                 abort(410, 'Das Foto wurde nach Abschluss der Prüfung gelöscht.')
             return send_from_directory(photo_dir, row['filename'], mimetype='image/jpeg')
@@ -446,7 +594,7 @@ def create_app(test_config=None):
         target.mkdir(parents=True, exist_ok=False)
         with db_context() as source, closing(sqlite3.connect(target / 'gas.sqlite3')) as dest:
             source.backup(dest)
-            names = [r[0] for r in dest.execute("SELECT filename FROM uploads WHERE status='pending'")]
+            names = [r[0] for r in dest.execute("SELECT filename FROM uploads WHERE status='pending' AND filename != ''")]
         (target / 'photos').mkdir()
         for name in names:
             shutil.copy2(photo_dir / name, target / 'photos' / name)

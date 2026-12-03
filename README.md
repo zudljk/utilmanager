@@ -198,12 +198,58 @@ Beispielantwort (`201 Created`):
 }
 ```
 
-`review_url` ist relativ zur App-Adresse. Dort wird der Wert geprüft, bei Bedarf
+`review_url` beginnt mit einem Slash und enthält den Subpath bereits. Zum Öffnen
+Schema und Host (gegebenenfalls mit Port) davor setzen. Dort wird der Wert geprüft, bei Bedarf
 korrigiert und gebucht. Mehrere OCR-Kandidaten werden nicht automatisch addiert.
 Die Texterkennung unterstützt kWh und MWh. Werte in MWh werden für die Prüfung
 und Speicherung in kWh umgerechnet (z. B. 1,25 MWh → 1250 kWh).
 Bei MWh werden Komma und Punkt als Dezimaltrennzeichen unterstützt.
 Ein OCR-Fehler lässt die manuelle Prüfung des Fotos weiterhin zu.
+
+Bei dunklen Thermendisplays sucht die Bildanalyse zuerst die große helle
+Zifferngruppe in der Bildmitte. Nur dieser Ausschnitt wird als Zahl gelesen;
+die kleinen Verbrauchswerte in den Monatsspalten bleiben außerhalb der OCR.
+Eine Graustufen- und eine Schwarz-Weiß-Variante müssen denselben Wert liefern. Ist der große Wert
+nicht eindeutig lokalisierbar oder lesbar, bleibt der Vorschlag leer – es gibt
+keinen Rückgriff auf einen kleineren Spaltenwert. Bitte das Display möglichst
+gerade, mittig und bildfüllend fotografieren. Stark abweichende Anordnungen oder
+Aufnahmewinkel können eine manuelle Eingabe erfordern.
+
+Für helle Vorlagen bleibt die bisherige Texterkennung verfügbar. Eng benachbarte,
+gleich große Ziffern werden anhand der Tesseract-Positionen zusammengeführt
+(z. B. `1 9 5` → `195`). Der Monat stammt weiterhin aus dem Upload-Feld `month`
+bzw. aus der Vormonatsvorgabe und muss am Foto geprüft werden.
+
+Unter **„Erkannter Text“** stehen die Ergebnisse der einzelnen OCR-Durchläufe.
+Die zusätzliche Bildaufbereitung verwendet nur temporäre Dateien, die direkt
+danach gelöscht werden. Das gespeicherte Foto für die Prüfung bleibt unverändert.
+Alle Tesseract-Durchläufe teilen sich ein Zeitbudget von 25 Sekunden.
+
+Für offene Fotos gibt es auf der Prüfseite **„Texterkennung erneut starten“**,
+etwa nach einem OCR-Update. Dadurch wird nur der Erkennungsvorschlag erneuert;
+Monat und Verbrauchsbuchungen ändern sich nicht. Ein identischer erneuter
+API-Upload liefert dagegen weiterhin den bestehenden Entwurf (Idempotenz).
+
+### Fehlgeschlagene Uploads
+
+Unter **„Fotos prüfen“ → „Fehlgeschlagene Uploads“** erscheinen abgewiesene
+Foto-Uploads aus dem Kurzbefehl und dem Webformular: Zeitpunkt (UTC), HTTP-Status,
+Fehlergrund, Verarbeitungsschritt, Anfrageformat und -größe sowie – falls bereits
+ausgelesen – die Namen der Datei- und Textfelder. Feldwerte, Zugangsdaten und
+zusätzliche Bilddateien werden dafür nicht gespeichert. Das Protokoll behält
+automatisch nur die letzten 100 Fehler und ist Teil des SQLite-Backups.
+
+Auch Fehler vor der eigentlichen Fotoverarbeitung werden erfasst, z. B. fehlende
+Anmeldung (401), fehlendes Dateifeld oder ungültiges Bild (400), Konflikte (409)
+und zu große Anfragen (413). Bei internen Fehlern (500) nennt die Übersicht den
+Verarbeitungsschritt; technische Details stehen im Serverlog. Dort erscheint
+auch für jeden fehlgeschlagenen Upload eine Warnung mit Fehlergrund und
+Versuchsnummer (`X-Upload-Failure-ID` im Response-Header).
+
+Die Datenbank wird beim App-Start automatisch erweitert. Frühere Fehlversuche
+können nicht nachträglich rekonstruiert werden. Anfragen, die bereits Traefik
+oder Gunicorn abweisen und die Flask nicht erreichen, können hier nicht erfasst
+werden. Ist die Datenbank nicht beschreibbar, bleibt der Fehler im Serverlog.
 
 ### Aufbewahrung der Fotos
 
@@ -238,16 +284,77 @@ Der API-Token erlaubt keine Buchungen, Änderungen oder Löschungen von Verbrauc
 
 ### Ablauf im iPhone-Kurzbefehl
 
+Die ausführliche Anleitung findest du in der Anwendung unter **„Fotos prüfen“ →
+„iPhone-Kurzbefehl einrichten“**, auch vom Foto-Upload aus erreichbar. Sie enthält
+kopierbare Adressen der geöffneten Installation einschließlich Subpath.
+Den Upload-Token entnimmst du der Server-`.env`; auf der Anleitungsseite wird er nicht angezeigt.
+
 1. Foto aufnehmen oder auswählen.
 2. Bild in JPEG konvertieren, ggf. verkleinern.
 3. Verbrauchsmonat bestimmen und zur Kontrolle anzeigen.
 4. Mit „Inhalte von URL abrufen“ als POST und Formular senden: `image` = Bild,
    `month` = Monat. Header `Authorization` = `Bearer <UPLOAD_TOKEN>`.
-5. `review_url` aus der JSON-Antwort mit der App-Basisadresse kombinieren und
+5. `review_url` aus der JSON-Antwort mit Schema und Host der App kombinieren und
    im Browser öffnen. Dort anmelden und den Messwert bestätigen.
 
 Bei langsamer Verbindung einen Timeout oder `409` nicht als erfolgreiche
 Buchung interpretieren; die Liste „Fotos prüfen“ zeigt eingegangene Aufnahmen.
+
+## Alternative: Text vom iPhone senden
+
+Die zweite Anleitung steht unter **„Fotos prüfen“ → „iPhone-Kurzbefehl einrichten“
+→ „Alternative: Text auf dem iPhone erkennen“**. Sie erklärt diese Reihenfolge:
+
+1. Foto aufnehmen.
+2. „Text aus Bild extrahieren“ und das Ergebnis als Variable `Verbrauchstext` speichern.
+3. `Verbrauchstext` mit „Ergebnis anzeigen“ anzeigen.
+4. „Inhalte von URL abrufen“: `POST`, Header `Authorization: Bearer <UPLOAD_TOKEN>`,
+   Anfragetext **Formular**, Feldtyp **Text**, Schlüssel `text`, Wert die Variable
+   `Verbrauchstext`. Optional ein Textfeld `month` im Format `YYYY-MM` ergänzen.
+
+Endpoint: **`POST /api/uploads/text`**, einschließlich eines konfigurierten
+Subpaths. Er akzeptiert ein URL-encodiertes oder Multipart-Formular mit `text`
+und optional `month`, alternativ den OCR-Text direkt als UTF-8-Body mit
+`Content-Type: text/plain`. Beim direkten Text-Body ist `month` ein optionaler
+Query-Parameter. JSON und Dateianhänge werden nicht angenommen.
+
+Beispiel mit einer UTF-8-Textdatei und explizitem Verbrauchsmonat:
+
+```sh
+curl --fail-with-body \
+  -H "Authorization: Bearer $UPLOAD_TOKEN" \
+  -H 'Content-Type: text/plain; charset=utf-8' \
+  --data-binary @verbrauch.txt \
+  'https://dein-server/utilmanager/api/uploads/text?month=2026-08'
+```
+
+Die Anfrage darf höchstens **64 KiB**, der Text höchstens **16.000 Zeichen**
+umfassen. Zeilenumbrüche werden bewahrt (CRLF wird zu LF vereinheitlicht).
+Ohne `month` gilt der letzte abgeschlossene Monat nach Berliner Zeit. Erkannte
+Monatsnamen wie „August“ oder „Augusi“ werden nicht als Datum übernommen.
+
+Die Auswertung erwartet die Überschrift „Gasverbrauch“ und bevorzugt einen
+Wert mit `kWh` in derselben Zeile, z. B. `195kWh`. Kleine Abweichungen wie `kWn`
+werden bei einem isolierten Textblock mit Warnung toleriert. Eine alleinstehende
+Zahl ohne Einheit kann nur zwischen der Monatsübersicht und dem nachfolgenden
+Spaltenwert als unsicherer Vorschlag dienen. `94` und `KWh` auf getrennten Zeilen
+werden **nicht zusammengesetzt**. Mehrere Kandidaten bleiben zur manuellen
+Auswahl stehen; ohne passenden Kandidaten bleibt das Wertefeld leer.
+
+Ein angenommener Text erzeugt einen Entwurf (`201`), auch wenn kein eindeutiger
+Wert erkannt wurde. Die Antwort enthält wie beim Foto-Upload `id`, `month`,
+`status`, `candidates_kwh`, `warning`, `review_url` und außerdem
+`source_type: "text"` sowie `photo_available: false`. Erst die Bestätigung auf
+der Prüfseite bucht den Verbrauch. Der vollständige OCR-Text ist dort sichtbar
+und bleibt nach Bestätigung oder Verwerfen als kleiner Erfassungsnachweis erhalten.
+Es werden weder Bilddateien gespeichert noch Tesseract aufgerufen.
+
+Identische Texte mit demselben Monat liefern den bestehenden Entwurf (`200`).
+Die Prüfung erfolgt anhand des Text-Hashes und optional `Idempotency-Key`;
+abweichender Inhalt oder Monat bei wiederverwendetem Schlüssel führt zu `409`.
+Fehlerhafte Text-Anfragen stehen ebenfalls unter „Fehlgeschlagene Uploads“.
+Die vorhandene SQLite-Datenbank wird beim Start automatisch erweitert;
+Backups enthalten auch die Textentwürfe.
 
 ## Backup und Wiederherstellung
 
